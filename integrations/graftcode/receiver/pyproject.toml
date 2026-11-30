@@ -1,0 +1,5 @@
+[project]
+name = "oasis-graftcode-receiver"
+version = "1.0.0"
+description = "Private control surface for approved Oasis mutation test jobs"
+requires-python = ">=3.10"

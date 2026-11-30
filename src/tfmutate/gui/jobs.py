@@ -8,8 +8,10 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,6 +36,14 @@ def execution_lock(root: Path):
     return stream
 
 
+def _sync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class JobManager:
     def __init__(self, store: DatasetStore):
         self.store, self.root = store, private_dir(store.root / 'jobs')
@@ -53,7 +63,16 @@ class JobManager:
             for directory in sorted(self.root.iterdir()):
                 if ID.fullmatch(directory.name) and directory.is_dir():
                     path = safe_path(directory / 'job.json', self.root)
-                    job = json.loads(read_bytes(path, 128 * 1024))
+                    try:
+                        job = json.loads(read_bytes(path, 128 * 1024))
+                    except FileNotFoundError:
+                        # Older builds created the directory before its first
+                        # record. Empty directories or lone temporary copies
+                        # of job.json indicate the worker could not have started.
+                        if all(entry.name.startswith('.job.json.') and not entry.is_symlink()
+                               and entry.is_file() for entry in directory.iterdir()):
+                            continue  # Leave abandoned data for inspection.
+                        raise  # Other evidence may describe a launched worker.
                     if job.get('state') in ACTIVE:
                         job.update(state='interrupted', finished_at=utc_now(),
                                    error='Server restarted before completion was confirmed; inspect the repository before rerunning.')
@@ -74,12 +93,31 @@ class JobManager:
     def _save(self, job: dict) -> None:
         write_json(self._directory(job['id']) / 'job.json', job)
 
-    def submit(self, body: dict) -> dict:
+    def _initialize_job(self, job: dict) -> Path:
+        directory = self._directory(job['id'])
+        if directory.exists():
+            raise FileExistsError('job directory already exists')
+        # A crash before rename leaves a staging name ignored on restart;
+        # after rename restart can see a complete queued record, never half a job.
+        with tempfile.TemporaryDirectory(prefix='.initializing-job-', dir=self.root) as staging:
+            temporary = Path(staging)
+            write_json(temporary / 'job.json', job)
+            write_json(temporary / 'request.json', job['config'])
+            _sync_directory(temporary)
+            os.rename(temporary, directory)
+            _sync_directory(self.root)
+        return directory
+
+    def submit(self, body: dict, *, worker_env: Mapping[str, str] | None = None,
+               python_executable: Path | None = None) -> dict:
         with self._mutex:
             self._refresh()
             if self._process is not None:
                 raise JobConflict('one job is already active; cancel or wait for it to finish')
-            config = validate_job(body, self.store.root)
+            if worker_env is None:
+                config = validate_job(body, self.store.root)
+            else:
+                config = validate_job(body, self.store.root, env=worker_env)
             if self._closed:
                 raise JobConflict('job manager is closed')
             if self._process is not None:
@@ -87,26 +125,29 @@ class JobManager:
             probe = execution_lock(self.store.root)
             probe.close()
             identifier = uuid.uuid4().hex
-            directory = private_dir(self._directory(identifier))
             job = {'id': identifier, 'state': 'queued', 'config': config, 'created_at': utc_now(),
                    'started_at': None, 'finished_at': None, 'dataset_id': None, 'error': None,
                    'progress': {'phase': 'queued', 'completed_commands': 0}, 'log_tail': '', 'duration_seconds': 0.0}
+            directory = self._initialize_job(job)
             self._jobs[identifier] = job
-            self._save(job)
-            write_json(directory / 'request.json', config)
-            env = dict(os.environ)
+            env = dict(os.environ if worker_env is None else worker_env)
             env['PYTHONPATH'] = str(Path(__file__).resolve().parents[2])
-            # Use the validated engine's directory, never a relative/cwd PATH entry.
-            executable = engine_path(config['engine'])
-            env['PATH'] = os.pathsep.join(dict.fromkeys([str(Path(executable).parent),
-                *(part for part in os.get_exec_path() if part and Path(part).is_absolute())]))
+            if worker_env is None:
+                # GUI default: put the validated engine first, never a relative/cwd PATH entry.
+                executable = engine_path(config['engine'])
+                engine_dir = [str(Path(executable).parent)] if executable is not None else []
+                env['PATH'] = os.pathsep.join(dict.fromkeys([*engine_dir,
+                    *(part for part in os.get_exec_path() if part and Path(part).is_absolute())]))
             env.update(CHECKPOINT_DISABLE='1', TF_IN_AUTOMATION='1', TF_INPUT='0', PYTHONUNBUFFERED='1')
             # Nuitka marks compiled modules with __compiled__, not sys.frozen.
             # Its executable cannot interpret Python's -m invocation (and may
             # reject it before entrypoint dispatch as accidental self-execution).
-            command = ([sys.executable, '--_oasis-gui-worker', str(directory)]
-                       if '__compiled__' in globals() else
-                       [sys.executable, '-m', 'tfmutate.gui.worker', str(directory)])
+            if python_executable is not None:
+                command = [os.fspath(python_executable), '-m', 'tfmutate.gui.worker', str(directory)]
+            elif '__compiled__' in globals():
+                command = [sys.executable, '--_oasis-gui-worker', str(directory)]
+            else:
+                command = [sys.executable, '-m', 'tfmutate.gui.worker', str(directory)]
             try:
                 with (directory / 'console.log').open('xb') as console:
                     self._process = subprocess.Popen(command,

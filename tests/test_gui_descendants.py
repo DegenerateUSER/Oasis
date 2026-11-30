@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import time
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -10,6 +11,24 @@ from test_gui_jobs import job_body, wait_for
 from test_gui_validation import SOURCE, git, tiny_repo as tiny_repo
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='POSIX process-group ownership')
+
+
+def test_group_probe_requires_worker_visible_in_its_own_group(monkeypatch):
+    from tfmutate.gui import worker
+
+    owner = os.getpid()
+    probe_pid = owner + 1
+    probe = MagicMock(pid=probe_pid, returncode=0)
+    probe.__enter__.return_value = probe
+    monkeypatch.setattr(worker.os, 'getpgrp', lambda: owner)
+    monkeypatch.setattr(worker.subprocess, 'Popen', lambda *args, **kwargs: probe)
+
+    probe_row = f'{probe_pid} {owner} R\n'
+    probe.communicate.return_value = (probe_row, '')
+    with pytest.raises(RuntimeError, match='cannot see its worker'):
+        worker._group_members()
+    probe.communicate.return_value = (f'{owner} {owner} S\n{probe_row}', '')
+    assert worker._group_members() == set()
 
 
 def wait_until(predicate, seconds=15):

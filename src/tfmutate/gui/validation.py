@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 from ..mutators import CATALOG, generate_mutants
@@ -23,11 +24,11 @@ LIMITS = {'max_mutants': (20, 5000), 'budget_seconds': (120, 7200),
 BASE_FIELDS = {'target_path', 'engine', 'operators', 'test_directory'}
 
 
-def engine_path(engine: str) -> str | None:
+def engine_path(engine: str, *, env: Mapping[str, str] | None = None) -> str | None:
     if engine not in {'terraform', 'tofu'}:
         return None
     # Never search the target working directory, including through a relative PATH entry.
-    trusted_path = os.pathsep.join(part for part in os.get_exec_path() if part and Path(part).is_absolute())
+    trusted_path = os.pathsep.join(part for part in os.get_exec_path(env) if part and Path(part).is_absolute())
     return shutil.which(engine, path=trusted_path)
 
 
@@ -35,11 +36,11 @@ def test_command(config: dict) -> str:
     return shlex.join([config['engine'], 'test', '-test-directory=' + config['test_directory']])
 
 
-def _git(root: Path, *args: str) -> str:
+def _git(root: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
     try:
         # Read-only Git commands can otherwise execute a repository-configured fsmonitor hook.
         result = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-C', str(root), *args],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=10, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError('Git inspection failed or timed out') from exc
     if result.returncode:
@@ -69,7 +70,8 @@ def _inspect_tree(root: Path) -> None:
                     raise ValueError('Terraform source exceeds GUI inspection size limits')
 
 
-def _validate(body: dict, data_dir: Path, *, job: bool) -> tuple[dict, Path, list]:
+def _validate(body: dict, data_dir: Path, *, job: bool,
+              env: Mapping[str, str] | None = None) -> tuple[dict, Path, list]:
     if not isinstance(body, dict):
         raise ValueError('expected a JSON object')
     allowed = BASE_FIELDS | (set(LIMITS) | {'acknowledge_execution'} if job else set())
@@ -97,9 +99,9 @@ def _validate(body: dict, data_dir: Path, *, job: bool) -> tuple[dict, Path, lis
             if type(value) is not int or not 1 <= value <= maximum:
                 raise ValueError(f'{key} must be an integer in 1..{maximum}')
             config[key] = value
-        if not engine_path(engine):
+        if not engine_path(engine, env=env):
             raise ValueError(f'{engine} is not available on the executable PATH')
-        if any(key.startswith('TF_CLI_ARGS') for key in os.environ):
+        if any(key.startswith('TF_CLI_ARGS') for key in (os.environ if env is None else env)):
             raise ValueError('implicit TF_CLI_ARGS are unsupported; unset them before launching a run')
     target = body.get('target_path')
     if not isinstance(target, str) or not target or len(target) > 4096 or '\x00' in target:
@@ -107,19 +109,23 @@ def _validate(body: dict, data_dir: Path, *, job: bool) -> tuple[dict, Path, lis
     path = safe_path(Path(target).expanduser())
     if not path.is_dir():
         raise ValueError('target_path is not an existing directory')
-    root = safe_path(Path(_git(path, 'rev-parse', '--show-toplevel'))).resolve()
+    root = safe_path(Path(_git(path, 'rev-parse', '--show-toplevel', env=env))).resolve()
     path = path.resolve()
     storage = Path(data_dir).resolve()
     if storage.is_relative_to(root) or root.is_relative_to(storage):
         raise ValueError('GUI state directory must be outside and not overlap the source repository')
-    _git(root, 'rev-parse', 'HEAD')
-    if _git(root, 'status', '--porcelain', '--untracked-files=no'):
+    _git(root, 'rev-parse', 'HEAD', env=env)
+    if _git(root, 'status', '--porcelain', '--untracked-files=no', env=env):
         raise ValueError('dirty tracked/index state: commit/stash changes or use an isolated worktree')
     _inspect_tree(root)
     modules = find_test_module_dirs(path, directory)
     if not modules:
         raise ValueError('no selected .tftest.hcl modules found; add tests beside .tf files or in test_directory')
     config['target_path'] = str(path)
+    if job and env is not None:
+        # Scope parsing can fall back to engine fmt. Let the isolated worker
+        # perform it rather than run the engine in this process's environment.
+        return config, root, []
     scopes = []
     for module in modules:
         scope = resolve_scope(module, root, test_command(config))
@@ -129,8 +135,8 @@ def _validate(body: dict, data_dir: Path, *, job: bool) -> tuple[dict, Path, lis
     return config, root, scopes
 
 
-def validate_job(body: dict, data_dir: Path) -> dict:
-    return _validate(body, data_dir, job=True)[0]
+def validate_job(body: dict, data_dir: Path, *, env: Mapping[str, str] | None = None) -> dict:
+    return _validate(body, data_dir, job=True, env=env)[0]
 
 
 def preview(body: dict, data_dir: Path) -> dict:
