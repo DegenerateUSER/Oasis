@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -45,7 +45,7 @@ def _sync_directory(directory: Path) -> None:
 
 
 class JobManager:
-    def __init__(self, store: DatasetStore):
+    def __init__(self, store: DatasetStore, *, state_guard: Callable[[], None] | None = None):
         self.store, self.root = store, private_dir(store.root / 'jobs')
         self._mutex = threading.RLock()
         self._snapshot_revision = 0
@@ -60,6 +60,8 @@ class JobManager:
             self._instance.close()
             raise JobConflict('another Oasis server owns this state directory') from exc
         try:
+            if state_guard is not None:
+                state_guard()
             for directory in sorted(self.root.iterdir()):
                 if ID.fullmatch(directory.name) and directory.is_dir():
                     path = safe_path(directory / 'job.json', self.root)
@@ -74,6 +76,14 @@ class JobManager:
                             continue  # Leave abandoned data for inspection.
                         raise  # Other evidence may describe a launched worker.
                     if job.get('state') in ACTIVE:
+                        if 'hosted' in job.get('config', {}):
+                            # The child's atomic checkpoint can outlive the parent.
+                            try:
+                                saved = json.loads(read_bytes(directory / 'progress.json', 8192))
+                                if isinstance(saved, dict):
+                                    job['progress'] = saved
+                            except (OSError, ValueError, RecursionError):
+                                pass
                         job.update(state='interrupted', finished_at=utc_now(),
                                    error='Server restarted before completion was confirmed; inspect the repository before rerunning.')
                         write_json(path, job)
@@ -109,12 +119,18 @@ class JobManager:
         return directory
 
     def submit(self, body: dict, *, worker_env: Mapping[str, str] | None = None,
-               python_executable: Path | None = None) -> dict:
+               python_executable: Path | None = None, hosted: dict | None = None) -> dict:
         with self._mutex:
             self._refresh()
             if self._process is not None:
                 raise JobConflict('one job is already active; cancel or wait for it to finish')
-            if worker_env is None:
+            if hosted is not None:
+                if worker_env is None or python_executable is None:
+                    raise ValueError('hosted jobs require an explicit environment and interpreter')
+                # Internal only: source must be prepared and validated in the
+                # owned child under the hosted budget and cancellation.
+                config = {**body, 'hosted': hosted}
+            elif worker_env is None:
                 config = validate_job(body, self.store.root)
             else:
                 config = validate_job(body, self.store.root, env=worker_env)
@@ -186,17 +202,30 @@ class JobManager:
         if code is None:
             self._signal_cancellation(job)
             return
+        hosted = 'hosted' in job['config']
+        cleanup_confirmed = False
         try:
             result = json.loads(read_bytes(directory / 'result.json', 64 * 1024))
             status = result['state']
             if status not in {'completed', 'failed', 'cancelled'}:
                 raise ValueError('invalid worker completion state')
+            if hosted and (code != 0 or result.get('fault_code') == 'cleanup_failed'):
+                raise ValueError('hosted worker cleanup was not confirmed')
+            cleanup_confirmed = True
             job.update(state=status, error=result.get('error'))
+            if hosted and status == 'failed':
+                job['fault_code'] = result.get('fault_code', 'job_failed')
             if status == 'completed':
                 dataset = self.store.publish_job(job['id'], Path(job['config']['target_path']).name + ' local run')
                 job['dataset_id'] = dataset['id']
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            job.update(state='failed', error=f'worker exited {code}; completion/evidence not verified: {exc}')
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+            if hosted and not cleanup_confirmed:
+                job.update(state='interrupted', fault_code='launch_uncertain',
+                           error='Hosted worker exited without confirmed cleanup. Reconcile the isolated worker before rerunning.')
+            else:
+                job.update(state='failed', error=f'worker exited {code}; completion/evidence not verified: {exc}')
+                if hosted:
+                    job['fault_code'] = 'artifact_unverified'
         job['finished_at'] = utc_now()
         job['progress']['phase'] = job['state']
         self._save(job)

@@ -7,6 +7,8 @@ import threading as _threading
 from pathlib import Path as _Path
 
 from tfmutate.graftcode_client import ERROR_CODE as _ERROR_CODE
+from tfmutate.graftcode_client import HOSTED_ENV as _HOSTED_ENV
+from tfmutate.graftcode_client import MAX_WORKER_PAYLOAD as _MAX_WORKER_PAYLOAD
 from tfmutate.graftcode_client import PROTOCOL as _PROTOCOL
 from tfmutate.graftcode_client import TOKEN as _TOKEN
 from tfmutate.graftcode_client import read_token as _read_token
@@ -28,8 +30,14 @@ def _get_worker():
     global _worker
     with _lock:
         if _worker is None:
+            options = {}
+            if any(name in _os.environ for name in _HOSTED_ENV):
+                options = {'team_id': _os.environ.get(_HOSTED_ENV[0]),
+                           'profile_file': _config_path(_HOSTED_ENV[1]),
+                           'bundle_dir': _config_path(_HOSTED_ENV[2]),
+                           'runtime_dir': _config_path('OASIS_REMOTE_RUNTIME_DIR')}
             _worker = RemoteWorker(_config_path('OASIS_REMOTE_STATE_DIR'),
-                                   python_executable=_config_path('OASIS_REMOTE_PYTHON'))
+                                   python_executable=_config_path('OASIS_REMOTE_PYTHON'), **options)
         return _worker
 
 
@@ -74,7 +82,7 @@ def _invoke(token, operation, *args):
         job = controlled[operation](*args)
         text = _json.dumps({'protocol': _PROTOCOL, 'ok': True, 'job': job},
                            ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-        if len(text.encode('utf-8')) > 128 * 1024:
+        if len(text.encode('utf-8')) > _MAX_WORKER_PAYLOAD:
             return _error('result_too_large')
         return text
     except WorkerError as exc:

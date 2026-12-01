@@ -12,12 +12,14 @@ import logging
 import shlex
 import time
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 from . import state
 from .classifier import classify_outcomes
-from .metrics import summarize
+from .metrics import SCORED_STATUSES, summarize
 from .mutators import CATALOG, Operator
 from .parser import find_test_module_dirs
 from .provenance import can_resume, configuration_inputs, configuration_signature, resume_context_is_known, write_manifest
@@ -37,6 +39,11 @@ class RepoResult:
     csv_path: str = ""
     manifest_path: str = ""
     summary_path: str = ""
+
+
+class _RunnerOptIns(TypedDict, total=False):
+    progress: Callable[[dict], None]
+    bounded_discovery: bool
 
 
 def _csv_path(output_dir: Path, repo_name: str) -> Path:
@@ -72,11 +79,21 @@ def run_repo(
     budget_seconds: float | None = None,
     max_mutants: int | None = None,
     output_csv: Path | None = None,
+    progress: Callable[[dict], None] | None = None,
+    bounded_discovery: bool = False,
 ) -> RepoResult:
     """Run one repo (or subtree), isolating failures without discarding any work.
 
     Budget and mutant limits apply across the selected modules, not separately to
     each one. Raw output may contain engine-emitted sensitive values; keep it local.
+
+    ``progress`` receives synchronous partial updates. Mutant counters describe
+    only the current module and reset on initialization, with a null total until
+    selection is complete. Excluded rows count as resolved without timing samples;
+    mutant samples include only validation and test commands for scored mutations.
+    Each module completion reports ``module_sample`` as [elapsed seconds, scored
+    mutants] when all selected rows scored and there were no other records, or null.
+    ``bounded_discovery`` requires ``max_mutants`` and omits unselected mutant rows.
     """
     repo_path, output_dir = Path(repo_path).resolve(), Path(output_dir)
     repo_name = repo_path.name
@@ -98,6 +115,8 @@ def run_repo(
             raise ValueError("budget-seconds must be positive")
         if max_mutants is not None and max_mutants <= 0:
             raise ValueError("max-mutants must be positive")
+        if bounded_discovery and max_mutants is None:
+            raise ValueError("bounded discovery requires max-mutants")
         if csv_path.exists() and not manifest_path.is_file():
             raise RuntimeError("existing CSV lacks a completion manifest; use a new output path")
         tokens = shlex.split(test_cmd)
@@ -116,6 +135,12 @@ def run_repo(
                    "plugin_cache_dir": str(Path(plugin_cache_dir).expanduser().resolve()) if plugin_cache_dir else None,
                    "allow_version_drift": allow_version_drift,
                    "engine_versions": {binary: engine_version}}
+        runner_opt_ins: _RunnerOptIns = {}
+        if progress is not None:
+            runner_opt_ins["progress"] = progress
+        if bounded_discovery:
+            runner_opt_ins["bounded_discovery"] = True
+            options["bounded_discovery"] = True  # Bounded and legacy artifacts are not interchangeable.
         signature = configuration_signature(repo_root, options)
         configuration = configuration_inputs(repo_root, options)
         initial_context_known = resume_context_is_known(repo_root)
@@ -131,10 +156,15 @@ def run_repo(
                                   "verified completed manifest and CSV checksum", str(csv_path),
                                   str(manifest_path), str(summary_path))
             raise RuntimeError("existing artifacts do not match a completed manifest/configuration/checksum; use a new output path")
+        if progress is not None:
+            progress({"phase": "discovering", "modules_total": None, "modules_completed": 0,
+                      "total": None, "completed": 0})
         test_directory, _ = command_options(test_cmd)
         module_dirs = [md for md in find_test_module_dirs(repo_path, test_directory)
                        if md.resolve().is_relative_to(repo_root)
                        and selected_test_files(md, test_cmd)]
+        if progress is not None:
+            progress({"modules_total": len(module_dirs)})
         if not module_dirs:
             raise RuntimeError("no selected .tftest.hcl test modules found")
         raw_dir.mkdir(parents=True, exist_ok=False)
@@ -144,26 +174,32 @@ def run_repo(
             remaining_budget = None if budget_seconds is None else budget_seconds - elapsed
             if remaining_budget is not None and remaining_budget <= 0:
                 modules.append({"module_dir": str(md.relative_to(repo_root)), "status": "budget_exhausted", "not_run": True})
+                if progress is not None:
+                    progress({"modules_completed": len(modules), "module_sample": None})
                 continue
             remaining_mutants = None if max_mutants is None else max(0, max_mutants - summarize(all_outcomes)["generated_mutants"])
             if remaining_mutants == 0:
                 modules.append({"module_dir": str(md.relative_to(repo_root)), "status": "limit_reached", "not_run": True})
+                if progress is not None:
+                    progress({"modules_completed": len(modules), "module_sample": None})
                 continue
             module_logs = raw_dir / f"module-{index:04d}"
             runner = Runner(module_dir=md, repo_root=repo_root, test_cmd=test_cmd, timeout=timeout,
                             operators=ops, plugin_cache_dir=plugin_cache_dir,
                             init_timeout=init_timeout, init_attempts=init_attempts,
                             budget_seconds=remaining_budget, max_mutants=remaining_mutants,
-                            log_dir=module_logs)
+                            log_dir=module_logs, **runner_opt_ins)
             module_started = time.perf_counter()
-            evidence = {"module_dir": str(md.relative_to(repo_root)), "log_dir": str(module_logs.resolve())}
+            evidence: dict[str, object] = {"module_dir": str(md.relative_to(repo_root)), "log_dir": str(module_logs.resolve())}
             try:
                 outcomes = runner.run_module()
-                classify_outcomes(outcomes, [p.read_text() for p in selected_test_files(md, test_cmd)])
+                if progress is None:
+                    classify_outcomes(outcomes, [p.read_text() for p in selected_test_files(md, test_cmd)])
                 all_outcomes.extend(outcomes)
                 evidence["status"] = "completed"
             finally:
-                evidence.update(duration_seconds=time.perf_counter() - module_started,
+                module_elapsed = time.perf_counter() - module_started
+                evidence.update(duration_seconds=module_elapsed,
                                 command_events=getattr(runner, "command_events", []),
                                 scope_warnings=getattr(runner, "scope_warnings", []),
                                 provider_versions=getattr(runner, "provider_versions", {}),
@@ -172,6 +208,14 @@ def run_repo(
                 with _atomic_stream(module_logs / "events.json") as stream:
                     json.dump(evidence, stream, sort_keys=True, indent=2, allow_nan=False)
                     stream.write("\n")
+            if progress is not None:
+                comparable = module_elapsed > 0 and bool(outcomes) and all(
+                    row.record_type == "mutant" and row.test_status in SCORED_STATUSES for row in outcomes
+                )
+                progress({"modules_completed": len(modules),
+                          "module_sample": [module_elapsed, len(outcomes)] if comparable else None})
+        if progress is not None:
+            progress({"phase": "finalizing"})
         state.require_clean(repo_root)
         if configuration_signature(repo_root, options) != signature:
             raise RuntimeError("configuration changed during run; refusing completion")

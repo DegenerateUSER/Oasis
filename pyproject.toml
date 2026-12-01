@@ -12,10 +12,18 @@ dependencies = [
 [project.scripts]
 oasis = "tfmutate.cli:main"
 tfmutate = "tfmutate.cli:main"
+oasis-hosted = "tfmutate.hosted.web:main"
+
+[project.optional-dependencies]
+hosted = [
+    "fastapi==0.136.0",
+    "uvicorn==0.44.0",
+]
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "httpx==0.28.1",
 ]
 
 [build-system]

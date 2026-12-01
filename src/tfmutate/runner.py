@@ -28,10 +28,14 @@ import re
 import shlex
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 
 from . import state
+from .classifier import classify_outcomes
+from .metrics import SCORED_STATUSES
 from .mutators import CATALOG, CATALOG_VERSION, Mutant, Operator, generate_mutants
 from .noop import default_is_shadowed
 from .parser import is_valid_hcl
@@ -206,6 +210,8 @@ class Runner:
     log_dir: Path | None = None
     budget_seconds: float | None = None
     max_mutants: int | None = None
+    progress: Callable[[dict], None] | None = None
+    bounded_discovery: bool = False
     command_events: list[dict] = field(default_factory=list, init=False)
     scope_warnings: list[str] = field(default_factory=list, init=False)
     _deadline: float | None = field(default=None, init=False)
@@ -218,6 +224,8 @@ class Runner:
         limits.extend(value for value in (self.budget_seconds, self.max_mutants) if value is not None)
         if any(value <= 0 for value in limits):
             raise ValueError("timeouts, budgets, attempts and limits must be positive")
+        if self.bounded_discovery and self.max_mutants is None:
+            raise ValueError("bounded discovery requires max-mutants")
         self.module_dir, self.repo_root = Path(self.module_dir), Path(self.repo_root)
 
     @property
@@ -338,6 +346,8 @@ class Runner:
         return row
 
     def run_module(self) -> list[MutantOutcome]:
+        if self.progress is not None:
+            self.progress({"phase": "initializing", "total": None, "completed": 0})
         state.require_clean(self.repo_root, git=self.git)
         started = time.perf_counter()
         self._deadline = started + self.budget_seconds if self.budget_seconds is not None else None
@@ -363,39 +373,61 @@ class Runner:
                 if self.log_dir:
                     self.log_dir.mkdir(parents=True, exist_ok=True)
                     (self.log_dir / "provider-lock.hcl").write_bytes(lock)
+            if self.progress is not None:
+                self.progress({"phase": "baseline"})
             base = self.baseline(init_ok)
             if not base.green:
                 row = self._baseline_row(base)
                 row.total_seconds = time.perf_counter() - started
                 return [row]
+            if self.progress is not None:
+                self.progress({"phase": "selecting"})
             outcomes = []
             tftest_texts = [p.read_text() for p in scope.test_files]
             mutants = self._mutants()
             if self.max_mutants is not None and len(mutants) > self.max_mutants:
-                outcomes.append(self._module_row("limit_reached", f"selected {self.max_mutants} of {len(mutants)} generated mutants"))
-                outcomes.extend(self._to_outcome(m, "n/a", "not_executed", "max-mutants limit") for m in mutants[self.max_mutants:])
+                if self.bounded_discovery:
+                    outcomes.append(self._module_row(
+                        "limit_reached", f"more than {self.max_mutants} eligible mutants were found",
+                    ))
+                else:
+                    outcomes.append(self._module_row("limit_reached", f"selected {self.max_mutants} of {len(mutants)} generated mutants"))
+                    outcomes.extend(self._to_outcome(m, "n/a", "not_executed", "max-mutants limit") for m in mutants[self.max_mutants:])
                 mutants = mutants[:self.max_mutants]
+            if self.progress is not None:
+                self.progress({"phase": "mutating", "total": len(mutants), "completed": 0})
             for index, mutant in enumerate(mutants):
                 if self._deadline is not None and time.perf_counter() >= self._deadline:
                     outcomes.append(self._module_row("budget_exhausted", "remaining mutants not executed"))
                     outcomes.extend(self._to_outcome(m, "n/a", "not_executed", "time budget exhausted") for m in mutants[index:])
+                    if self.progress is not None:
+                        # Resolve the excluded tail together; no work remains to time.
+                        self.progress({"phase": "mutating", "completed": len(mutants)})
                     break
                 variable_name = (mutant.resource_address or "").removeprefix("variable.")
                 root_default = Path(mutant.file).parent.resolve() == self.module_dir.resolve() and scope.roots == [self.module_dir]
                 if mutant.surface == "V" and not root_default:
-                    outcomes.append(self._to_outcome(mutant, "n/a", "scope_unresolved", "child/alternate-module default override scope is unresolved"))
-                    continue
-                if mutant.surface == "V" and default_is_shadowed(variable_name, tftest_texts):
-                    outcomes.append(self._to_outcome(mutant, "n/a", "no_op", "override-shadowed default"))
-                    continue
-                external_inputs = (f"TF_VAR_{variable_name}" in os.environ
-                                   or any(self.module_dir.glob("*.auto.tfvars*"))
-                                   or any((self.module_dir / name).exists() for name in ("terraform.tfvars", "terraform.tfvars.json"))
-                                   or any(token == "-var" or token.startswith("-var=") for token in shlex.split(self.test_cmd)))
-                if mutant.surface == "V" and external_inputs:
-                    outcomes.append(self._to_outcome(mutant, "n/a", "scope_unresolved", "external variable input influence is unresolved"))
-                    continue
-                outcomes.append(self.run_mutant(mutant))
+                    row = self._to_outcome(mutant, "n/a", "scope_unresolved", "child/alternate-module default override scope is unresolved")
+                elif mutant.surface == "V" and default_is_shadowed(variable_name, tftest_texts):
+                    row = self._to_outcome(mutant, "n/a", "no_op", "override-shadowed default")
+                else:
+                    external_inputs = (f"TF_VAR_{variable_name}" in os.environ
+                                       or any(self.module_dir.glob("*.auto.tfvars*"))
+                                       or any((self.module_dir / name).exists() for name in ("terraform.tfvars", "terraform.tfvars.json"))
+                                       or any(token == "-var" or token.startswith("-var=") for token in shlex.split(self.test_cmd)))
+                    if mutant.surface == "V" and external_inputs:
+                        row = self._to_outcome(mutant, "n/a", "scope_unresolved", "external variable input influence is unresolved")
+                    else:
+                        row = self.run_mutant(mutant)  # Returns only after restoring the mutated file.
+                outcomes.append(row)
+                if self.progress is not None:
+                    update: dict[str, str | int | float] = {"phase": "mutating", "completed": index + 1}
+                    if row.record_type == "mutant" and row.test_status in SCORED_STATUSES:
+                        classify_outcomes([row], tftest_texts)
+                        sample = row.validate_seconds + row.test_seconds
+                        if row.test_seconds > 0 and isfinite(sample) and sample > 0:
+                            update["sample_seconds"] = sample
+                    self.progress(update)
             outcomes.extend(self._discovery_rows)
             if not mutants and not self._discovery_rows:
                 outcomes.append(self._module_row("no_targets", "no eligible literal mutation sites"))
@@ -414,7 +446,13 @@ class Runner:
     def _mutants(self) -> list[Mutant]:
         mutants: list[Mutant] = []
         scope = resolve_scope(self.module_dir, self.repo_root, self.test_cmd)
+        remaining = self.max_mutants if self.bounded_discovery else None
+        if remaining is not None:
+            # One additional candidate distinguishes an exact fit from truncated discovery.
+            remaining += 1
         for tf in scope.files:
+            if remaining == 0:
+                break
             text = tf.read_bytes().decode("utf-8")
             if not is_valid_hcl(text, self._binary):
                 row = self._module_row("skipped_file", "source failed engine syntax gate")
@@ -422,7 +460,12 @@ class Runner:
                 row.mutant_id = f"(skipped_file)@{row.file_mutated}"
                 self._discovery_rows.append(row)
                 continue
-            mutants.extend(generate_mutants(tf, text, self.operators))
+            if remaining is None:
+                mutants.extend(generate_mutants(tf, text, self.operators))
+            else:
+                batch = generate_mutants(tf, text, self.operators, limit=remaining)
+                mutants.extend(batch)
+                remaining -= len(batch)
         return mutants
 
     def _rel(self, path: str) -> str:

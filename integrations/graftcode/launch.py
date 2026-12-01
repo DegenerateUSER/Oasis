@@ -10,7 +10,7 @@ import sysconfig
 import tempfile
 from pathlib import Path
 
-from tfmutate.graftcode_client import GraftcodeClient, GraftcodeError, read_token
+from tfmutate.graftcode_client import HOSTED_ENV, GraftcodeClient, GraftcodeError, read_token
 
 GATEWAY = '/opt/graftcode/bin/gg'
 WORK_PORT = '16411'
@@ -51,6 +51,30 @@ def private_directory(variable: str) -> Path:
     return path
 
 
+def hosted_environment(scratch: Path, state: Path | None = None) -> dict[str, str]:
+    options = {name: os.environ[name] for name in HOSTED_ENV if name in os.environ}
+    if not options:
+        return {}
+    if len(options) != len(HOSTED_ENV) or not all(options.values()):
+        raise NotReady('set all hosted settings or none')
+    from tfmutate.hosted_profiles import load_profiles
+    from tfmutate.runner import check_pinned_version
+
+    team, profile, bundles = (options[name] for name in HOSTED_ENV)
+    profiles = load_profiles(Path(profile), Path(bundles), team)
+    approved = (Path(profile).resolve(), Path(bundles).resolve())
+    writable = (scratch.resolve(),) if state is None else (scratch.resolve(), state.resolve())
+    if any(a.is_relative_to(b) or b.is_relative_to(a) for a in writable for b in approved):
+        raise NotReady('hosted input mounts cannot overlap writable state or runtime')
+    if any(not (os.statvfs(path).f_flag & os.ST_RDONLY) for path in approved):
+        raise NotReady('hosted inputs must be on read-only mounts')
+    for engine in {entry.engine for entry in profiles.values()}:
+        if not check_pinned_version(engine).ok:
+            raise NotReady('approved engine is missing or not at its pinned version')
+    options['OASIS_REMOTE_RUNTIME_DIR'] = str(scratch)
+    return options
+
+
 def main(args: list[str]) -> int:
     if args not in ([], ['--preflight'], ['--healthcheck']):
         print('usage: launch.py [--preflight|--healthcheck]', file=sys.stderr)
@@ -61,6 +85,9 @@ def main(args: list[str]) -> int:
             raise NotReady('run the Gateway worker on Linux as a non-root UID')
         state = private_directory('OASIS_REMOTE_STATE_DIR')
         scratch = private_directory('OASIS_REMOTE_RUNTIME_DIR')
+        if (scratch.resolve().is_relative_to(state.resolve()) or state.resolve().is_relative_to(scratch.resolve())):
+            raise NotReady('the persistent state and runtime scratch directories must not overlap')
+        hosted = hosted_environment(scratch, state)
         token_file = Path(os.environ.get('OASIS_REMOTE_TOKEN_FILE', ''))
         if not token_file.is_absolute():
             raise NotReady('OASIS_REMOTE_TOKEN_FILE must be an absolute path')
@@ -79,8 +106,6 @@ def main(args: list[str]) -> int:
             raise NotReady('the Python shared library for Gateway is missing')
         if not os.access(GATEWAY, os.X_OK):
             raise NotReady('the pinned Gateway executable is missing')
-        if (scratch.is_relative_to(state) or state.is_relative_to(scratch)):
-            raise NotReady('the persistent state and runtime scratch directories must not overlap')
         # Gateway byte-compiles the receiver even with PYTHONDONTWRITEBYTECODE.
         # Put both that cache and the extracted Gateway runtime on a private tmpfs.
         work = Path(tempfile.mkdtemp(prefix='gateway-', dir=scratch))
@@ -89,7 +114,7 @@ def main(args: list[str]) -> int:
                'PYTHONHOME': sys.base_prefix, 'PYTHONDONTWRITEBYTECODE': '1',
                'PYTHONPATH': sysconfig.get_path('purelib'), 'HYPERTUBE_PYTHON_RUNTIME_PATH': str(library),
                'OASIS_REMOTE_STATE_DIR': str(state), 'OASIS_REMOTE_TOKEN_FILE': str(token_file),
-               'OASIS_REMOTE_PYTHON': sys.executable}
+               'OASIS_REMOTE_PYTHON': sys.executable, **hosted}
         os.chdir(work)
         os.execve(GATEWAY, [GATEWAY, '--runtime', 'python', '--modules', str(receiver), '--GSMU=0', '--GV=0',
                             '--noVersioning', '--port', WORK_PORT, '--httpPort', '16412', '--types',

@@ -1,7 +1,9 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
 import './styles.css';
+
+const HostedWorkspace = lazy(() => import('./HostedWorkspace'));
 
 class WorkspaceBoundary extends Component<{ children: ReactNode }, { error: boolean }> {
   state = { error: false };
@@ -12,4 +14,7 @@ class WorkspaceBoundary extends Component<{ children: ReactNode }, { error: bool
     return this.props.children;
   }
 }
-createRoot(document.getElementById('root')!).render(<WorkspaceBoundary><App /></WorkspaceBoundary>);
+const workspace = window.location.pathname === '/workspace'
+  ? <Suspense fallback={<main><p role="status">Opening workspace…</p></main>}><HostedWorkspace /></Suspense>
+  : <App />;
+createRoot(document.getElementById('root')!).render(<WorkspaceBoundary>{workspace}</WorkspaceBoundary>);

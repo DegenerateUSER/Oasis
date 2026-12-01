@@ -22,6 +22,8 @@ ID = re.compile(r'[a-f0-9]{32}\Z')
 ERROR_CODE = re.compile(r'[a-z][a-z0-9_]{0,63}\Z')
 TOOL_NAME = re.compile(r'[a-zA-Z0-9_.:/-]{1,200}\Z')
 PRESETS = ('baseline', 'strengthened')
+PROFILE = re.compile(r'repo-[a-z0-9][a-z0-9-]{0,43}\Z')
+HOSTED_ENV = ('OASIS_REMOTE_TEAM_ID', 'OASIS_REMOTE_PROFILE_FILE', 'OASIS_REMOTE_BUNDLE_DIR')
 TOOLS = {
     'oasis_start': {'token', 'request_id', 'preset'},
     'oasis_status': {'token', 'job_id'},
@@ -29,6 +31,11 @@ TOOLS = {
     'oasis_result': {'token', 'job_id'},
 }
 MAX_RESPONSE = 512 * 1024
+MAX_WORKER_PAYLOAD = 128 * 1024
+
+
+def valid_preset(value: object) -> bool:
+    return isinstance(value, str) and (value in PRESETS or PROFILE.fullmatch(value) is not None)
 
 
 class GraftcodeError(RuntimeError):
@@ -239,8 +246,8 @@ class GraftcodeClient:
         return job
 
     def start(self, request_id: str, preset: str) -> dict:
-        if not isinstance(request_id, str) or not ID.fullmatch(request_id) or preset not in PRESETS:
-            raise ValueError('invalid request ID or fixture preset')
+        if not isinstance(request_id, str) or not ID.fullmatch(request_id) or not valid_preset(preset):
+            raise ValueError('invalid request ID or preset identifier')
         return self._call('oasis_start', request_id=request_id, preset=preset)
 
     def _job(self, operation: str, job_id: str) -> dict:
@@ -286,7 +293,8 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest='command', required=True)
     start = commands.add_parser('start')
     start.add_argument('--request-id', required=True)
-    start.add_argument('--preset', required=True, choices=PRESETS)
+    start.add_argument('--preset', required=True, metavar='PRESET',
+                       help='baseline, strengthened, or an operator-approved repo-* profile')
     for operation in ('status', 'cancel', 'result'):
         commands.add_parser(operation).add_argument('job_id')
     args = parser.parse_args(argv)

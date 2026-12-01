@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-User delegated the recommendation and approved React/TypeScript packaged with the existing Python CLI. Local-only browser UI; no hosted service or login. Use the existing verified execution and metrics contracts instead of a second mutation engine.
+React/TypeScript is packaged with the Python CLI. The standalone Signal UI runs on loopback. The hosted workspace uses the same frontend bundle and mutation engine with a separate web entry point.
 
 ## Users
 
@@ -20,7 +20,7 @@ Oasis evaluates the semantic quality of Terraform/OpenTofu test suites using pre
 
 ## Operating Context
 
-Local repositories, installed Terraform/OpenTofu, CSV/JSON completion artifacts, diagnostic logs and historical benchmark CSVs. No cloud account or hosted deployment is part of the GUI delivery.
+Standalone evaluation uses local repositories, installed Terraform/OpenTofu, completion artifacts, diagnostic logs and historical benchmark CSVs.
 
 ## Capabilities and Constraints
 
@@ -40,3 +40,7 @@ Existing benchmark CSVs are historical data, not fresh evaluations. Verified tin
 - Safe local control: explicit bounded execution, single active job and no arbitrary shell command field.
 - One scoring contract across CLI and GUI.
 - Keep the CLI install useful without Node at runtime.
+
+## Hosted workspace
+
+Infrastructure teams sign in with a GitHub App and connect a repository selected for that app. An administrator approves the exact revision and runner limits before the repository can run. Hosted work always traverses a private Graftcode Gateway. The workspace retains run history, reports measured progress and estimates, and verifies the result digest before offering a download. See [the hosted setup guide](Docs/HOSTED.md).

@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -12,7 +14,9 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .. import orchestrator, runner
+from ..hosted_progress import HostedProgress
 from ..mutators import CATALOG
+from ..parser import find_test_module_dirs
 from .jobs import execution_lock
 from .store import private_dir, read_bytes, safe_path, write_json
 from .validation import test_command, validate_job
@@ -116,6 +120,10 @@ def run(directory: Path) -> None:
     cancel_requested = False
     in_child_command = False
     config = None
+    hosted = None
+    finish = None
+    workspace = None
+    hosted_progress = None
 
     def interrupted(signum, frame):
         nonlocal cancel_requested
@@ -153,32 +161,97 @@ def run(directory: Path) -> None:
             in_child_command = False
 
     def tracked(self, argv, timeout):
-        progress['phase'] = argv[1] if len(argv) > 1 else 'command'
-        write_json(directory / 'progress.json', progress)
+        phase = argv[1] if len(argv) > 1 else 'command'
+        if hosted_progress is None:
+            progress['phase'] = phase
+            write_json(directory / 'progress.json', progress)
         result = original(self, argv, timeout)
-        progress['completed_commands'] += 1
-        write_json(directory / 'progress.json', progress)
-        print(f"Completed command {progress['completed_commands']}: {progress['phase']}", flush=True)
+        if hosted_progress is None:
+            progress['completed_commands'] += 1
+            write_json(directory / 'progress.json', progress)
+            print(f"Completed command {progress['completed_commands']}: {phase}", flush=True)
+        else:
+            hosted_progress.command_finished()
         return result
 
+    def check_active() -> float:
+        nonlocal budget_expired
+        if cancel_requested:
+            raise KeyboardInterrupt
+        assert finish is not None
+        remaining = finish - time.monotonic()
+        if remaining <= 0:
+            budget_expired = True
+            raise KeyboardInterrupt
+        return remaining
+
+    def checkpoint(event: dict) -> None:
+        check_active()
+        assert hosted_progress is not None
+        hosted_progress.update(event)
+
+    def cleanup_phase(phase: str) -> None:
+        if hosted_progress is not None:
+            hosted_progress.update({'phase': phase})
+        else:
+            progress['phase'] = phase
+            write_json(directory / 'progress.json', progress)
+
     result = {'state': 'failed', 'error': 'Worker did not finish'}
+    fault_code = 'job_failed'
     try:
         # Scoped to this dedicated worker process. This also covers subprocess
-        # calls outside Runner._exec (e.g. Git and the parser's syntax gate).
+        # calls outside Runner._exec (e.g. validation Git and the syntax gate).
         subprocess.run = cancellable_command
         runner.Runner._exec = tracked
-        config = json.loads(read_bytes(directory / 'request.json', 64 * 1024))
-        signal.setitimer(signal.ITIMER_REAL, min(7200, max(1, config['budget_seconds'])))
+        request = json.loads(read_bytes(directory / 'request.json', 64 * 1024))
+        hosted = request.get('hosted')
+        budget = min(14_400 if hosted is not None else 7200, max(1, request['budget_seconds']))
+        finish = time.monotonic() + budget
+        signal.setitimer(signal.ITIMER_REAL, budget)
         write_json(directory / 'ready.json', {'ready': True})
+        if hosted is not None:
+            candidate = safe_path(Path(hosted['workspace']))
+            if (not re.fullmatch(r'job-[a-f0-9]{32}', candidate.name)
+                    or os.environ.get('HOME') != str(candidate / 'home')):
+                raise ValueError('invalid private workspace')
+            workspace = candidate
+            hosted_progress = HostedProgress(lambda event: write_json(directory / 'progress.json', event))
         if (directory / 'cancel.json').is_file():
             raise KeyboardInterrupt
-        config = validate_job(config, root)
+        if hosted_progress is None:
+            config = validate_job(request, root)
+            options = {}
+        else:
+            from ..hosted_profiles import parse_profile, stage_profile
+            assert hosted is not None and finish is not None
+            fault_code = 'source_unavailable'
+            profile = parse_profile(hosted['preset'], hosted['profile'])
+            if profile.budget_seconds != budget or workspace is None:
+                raise ValueError('inconsistent hosted request')
+            checkpoint({'phase': 'preparing_source'})
+            target = stage_profile(profile, Path(hosted['bundle_dir']), workspace, os.environ,
+                                   remaining_seconds=check_active)
+            checkpoint({'phase': 'checking'})
+            config = validate_job({
+                'target_path': str(target), 'engine': profile.engine, 'operators': list(profile.operators),
+                'test_directory': profile.test_directory, 'acknowledge_execution': True,
+                'max_mutants': profile.max_mutants, 'timeout': profile.timeout_seconds,
+                'init_timeout': profile.init_timeout_seconds, 'init_attempts': 1,
+            }, root, env=os.environ)
+            if len(find_test_module_dirs(target, profile.test_directory)) > 32:
+                raise ValueError('hosted source exceeds the module limit')
+            budget = check_active()
+            fault_code = 'job_failed'
+            options = {'progress': checkpoint, 'bounded_discovery': True}
         artifacts = private_dir(directory / 'artifacts')
         outcome = orchestrator.run_repo(Path(config['target_path']), artifacts,
             test_cmd=test_command(config), operators=[CATALOG[op] for op in config['operators']],
             timeout=config['timeout'], init_timeout=config['init_timeout'], init_attempts=config['init_attempts'],
-            budget_seconds=config['budget_seconds'], max_mutants=config['max_mutants'],
-            output_csv=artifacts / 'results.csv')
+            budget_seconds=budget if hosted is not None else config['budget_seconds'],
+            max_mutants=config['max_mutants'], output_csv=artifacts / 'results.csv', **options)
+        if hosted_progress is not None:
+            checkpoint({'phase': 'finalizing'})
         result = {'state': 'completed' if outcome.status in {'completed', 'skipped'} else 'failed',
                   'error': outcome.reason[:4000] or None, 'outcome': asdict(outcome)}
     except KeyboardInterrupt:
@@ -194,9 +267,8 @@ def run(directory: Path) -> None:
         # Core restoration finally blocks have finished before TERM/KILL can
         # reach any descendants. Keep this worker, its group ID and its flock
         # alive until draining is confirmed, even if the GUI server restarts.
-        progress['phase'] = 'draining'
         try:
-            write_json(directory / 'progress.json', progress)
+            cleanup_phase('draining')
         except OSError:
             pass  # A progress-write failure must not bypass descendant draining.
         cleanup_failed = False
@@ -209,7 +281,7 @@ def run(directory: Path) -> None:
                 result = {'state': 'failed', 'error': f'Descendant cleanup failed before retry: {exc}'[:4000]}
                 progress.update(phase='cleanup_blocked', error=result['error'] + '; execution ownership retained until cleanup is confirmed')
                 try:
-                    write_json(directory / 'progress.json', progress)
+                    cleanup_phase('cleanup_blocked')
                 except OSError:
                     pass  # Inspection failure must not make us drop the flock.
                 time.sleep(0.5)
@@ -220,14 +292,36 @@ def run(directory: Path) -> None:
                       'error': 'Wall-clock execution budget exhausted; owned source restoration finished.' if budget_expired else None}
         # A descendant's shutdown handler may itself have written source after
         # restoration. Confirm tracked/index cleanliness only once it is stopped.
-        if config and (cancel_requested or drained or cleanup_failed):
+        if config and (hosted is not None or cancel_requested or drained or cleanup_failed):
             from .validation import _git
             try:
                 repo = Path(_git(Path(config['target_path']), 'rev-parse', '--show-toplevel'))
                 if _git(repo, 'status', '--porcelain', '--untracked-files=no'):
                     raise ValueError('tracked changes remain after cleanup; inspect the repository before rerunning')
             except Exception as exc:
+                cleanup_failed = True
                 result = {'state': 'failed', 'error': f'Restoration could not be confirmed: {exc}'}
+        if workspace is not None:
+            try:
+                shutil.rmtree(workspace)
+            except OSError:
+                cleanup_failed = True
+                result = {'state': 'failed', 'error': 'Disposable hosted source could not be removed'}
+        if hosted is not None:
+            if budget_expired and not cleanup_failed:
+                result = {'state': 'failed', 'error': 'Hosted wall-clock budget exhausted',
+                          'fault_code': 'budget_exhausted'}
+            elif cancel_requested and not cleanup_failed and fault_code == 'source_unavailable':
+                # A same-group Git process can exit on SIGINT before staging
+                # returns, surfacing as a source error. It is a cancellation
+                # only after descendants and the disposable checkout are gone.
+                result = {'state': 'cancelled', 'error': None}
+            elif result['state'] == 'failed':
+                result['fault_code'] = 'cleanup_failed' if cleanup_failed else fault_code
+            try:
+                cleanup_phase(result['state'])
+            except OSError:
+                pass  # Still persist the terminal result after cleanup.
         write_json(directory / 'result.json', result)
         lock.close()
 

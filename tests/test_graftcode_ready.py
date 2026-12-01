@@ -49,3 +49,15 @@ def test_readiness_proves_the_exact_process_group_query(tmp_path):
     ''')
     with pytest.raises(launch.NotReady, match='process-group'):
         launch.require_procps(fake)
+
+
+def test_partial_hosted_configuration_cannot_fall_back_to_fixtures(tmp_path, monkeypatch):
+    launch = _launch()
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir(mode=0o700)
+    for key in ('OASIS_REMOTE_TEAM_ID', 'OASIS_REMOTE_PROFILE_FILE', 'OASIS_REMOTE_BUNDLE_DIR'):
+        monkeypatch.delenv(key, raising=False)
+    assert launch.hosted_environment(scratch) == {}
+    monkeypatch.setenv('OASIS_REMOTE_TEAM_ID', 'reviewed-team')
+    with pytest.raises(launch.NotReady, match='hosted settings'):
+        launch.hosted_environment(scratch)
