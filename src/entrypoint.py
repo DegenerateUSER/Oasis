@@ -1,9 +1,13 @@
-"""Native executable entry point, including the private GUI worker dispatch."""
+"""Native executable entry point, including private worker dispatch."""
 import sys
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 3 and argv[0] == '--_oasis-cli-worker':
+        from tfmutate.local_cli_gateway import run_worker
+
+        return run_worker(argv[1:])
     # A compiled executable cannot interpret Python's ``-m`` worker command.
     # Keep this private, exact-arity route separate from the public CLI parser.
     if len(argv) == 2 and argv[0] == '--_oasis-gui-worker':

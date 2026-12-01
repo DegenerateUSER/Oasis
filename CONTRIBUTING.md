@@ -63,9 +63,11 @@ The unit tests use lightweight hand-written `.tf` fixtures and do **not** requir
 # Preview mutants for a local .tf file
 uv run oasis preview fixtures/phase0/main.tf
 
-# Run the full cycle against the bundled fixture
-uv run oasis run fixtures/phase0/
+# After configuring the local Gateway, opt into the real CLI checks
+OASIS_TEST_GRAFTCODE_GATEWAY=/absolute/path/to/gg uv run pytest -q tests/test_cli_reporting.py
 ```
+
+See [Graftcode setup](Docs/GRAFTCODE.md#required-setup-for-local-cli-run). The real CLI checks create a tiny committed provider-free target. Default tests do not download or require Gateway.
 
 ---
 

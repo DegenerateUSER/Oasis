@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__
@@ -83,33 +84,43 @@ def _preview(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
-    from .metrics import summarize
-    from .orchestrator import run_repo
-    from .reporter import read_csv
+    if os.name != 'posix':
+        print('error: local evaluations require Graftcode on native macOS arm64; no evaluation started.', file=sys.stderr)
+        return 2
+    from .local_cli_process import _latched_interrupts
 
-    root, output = Path(args.target).resolve(), Path(args.output).resolve()
+    try:
+        with _latched_interrupts() as interrupted:
+            return _run_gated(args, interrupted)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run_gated(args: argparse.Namespace, interrupted: Callable[[], bool]) -> int:
+    from .local_cli_gateway import evaluate
+
+    root, output = Path(args.target).resolve(), Path(args.output).absolute()
     if not root.is_dir():
         print(f"not a target directory: {root}", file=sys.stderr)
         return 2
     try:
         operators = select_operators(args.operator, args.category)
-        result = run_repo(root, output.parent, output_csv=output,
-                          test_cmd=args.test_cmd, timeout=args.timeout,
-                          operators=operators,
-                          plugin_cache_dir=Path(args.plugin_cache_dir).expanduser(),
-                          allow_version_drift=args.allow_version_drift,
-                          init_timeout=args.init_timeout, init_attempts=args.init_attempts,
-                          budget_seconds=args.budget_seconds, max_mutants=args.max_mutants)
-    except (OSError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        result, report = evaluate(root, output, {
+            'test_cmd': args.test_cmd, 'timeout': args.timeout, 'operators': [op.id for op in operators],
+            'plugin_cache_dir': str(Path(args.plugin_cache_dir).expanduser()),
+            'allow_version_drift': args.allow_version_drift, 'init_timeout': args.init_timeout,
+            'init_attempts': args.init_attempts, 'budget_seconds': args.budget_seconds, 'max_mutants': args.max_mutants,
+        }, interrupted=interrupted)
+    except KeyboardInterrupt:
+        print('interrupted: Graftcode evaluation stopped; no new result published.', file=sys.stderr)
+        return 130
     if result.status == "failed":
         print(f"error: {result.reason}", file=sys.stderr)
         return 1
-    report = summarize(read_csv(output))
     score = report["mutation_score"]
     score_text = f"{score:.1%}" if score is not None else "n/a (no scored mutants)"
-    print(f"[+] {result.status}: {output}")
+    print(f"[+] {result.status}: {result.csv_path}")
     print(f"[+] Mutation score: {score_text}; assertion kills={report['killed_assert']}, "
           f"engine-error kills={report['killed_error']}, survived={report['survived']}")
     print(f"[+] {report['generated_mutants']} mutant records; "
@@ -337,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     preview.set_defaults(func=_preview)
 
-    run = sub.add_parser("run", help="run the full mutation cycle over a repo and write a CSV")
+    run = sub.add_parser("run", help="evaluate a trusted local repo through Graftcode and write a verified CSV")
     run.add_argument("target", help="a repo or directory containing .tftest.hcl test modules")
     run.add_argument("-O", "--output", default="results.csv", help="CSV output path")
     run.add_argument(

@@ -32,7 +32,7 @@ uv sync --locked
 uv run oasis --version
 ```
 
-Terraform or OpenTofu must be separately available to execute native commands; provider dependencies and engine version pins belong to the target repository. This documentation does not assert that release binaries or native installers were rebuilt or verified for this source revision.
+Terraform or OpenTofu must be separately available to execute native commands; provider dependencies and engine version pins belong to the target repository. CLI `run` also requires the [private Graftcode setup](Docs/GRAFTCODE.md#required-setup-for-local-cli-run) (native macOS arm64). Help, preview and standalone Signal still work without Gateway.
 
 ## Local browser workspace
 
@@ -50,7 +50,8 @@ The GUI provides CSV exploration/import/export and bounded local jobs. It is **l
 # Read-only source preview; the CLI may invoke the engine's fmt check
 uv run oasis preview /path/to/trusted-module
 
-# Use a clean, committed target and keep output outside it
+# After setting up local Graftcode, use a clean, committed target
+# and keep output outside it
 uv run oasis run /path/to/trusted-repo \
   --output /path/outside-target/results.csv \
   --max-mutants 3 --budget-seconds 60 \

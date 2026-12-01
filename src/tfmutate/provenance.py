@@ -66,10 +66,14 @@ def configuration_inputs(root: Path, options: dict) -> dict:
             "files": hashes, "options": options}
 
 
-def configuration_signature(root: Path, options: dict) -> str:
-    payload = configuration_inputs(root, options)
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+def hash_configuration(configuration: dict) -> str:
+    """Hash collected or recorded configuration using the signature format."""
+    return hashlib.sha256(json.dumps(configuration, sort_keys=True, separators=(",", ":"),
                                      default=str).encode()).hexdigest()
+
+
+def configuration_signature(root: Path, options: dict) -> str:
+    return hash_configuration(configuration_inputs(root, options))
 
 
 def write_manifest(path: Path, signature: str, csv: Path, metadata: dict) -> None:
@@ -99,7 +103,11 @@ def write_manifest(path: Path, signature: str, csv: Path, metadata: dict) -> Non
         Path(temporary).unlink(missing_ok=True)
 
 
-def can_resume(path: Path, csv: Path, signature: str, *, require_resumable: bool = True) -> bool:
+def can_resume(
+    path: Path, csv: Path, signature: str, *, require_resumable: bool = True,
+    verify_configuration: bool = False,
+) -> bool:
+    """Check completion and artifact hashes, optionally verifying the recorded configuration."""
     try:
         path, csv = Path(path), Path(csv)
         if path.is_symlink() or csv.is_symlink():
@@ -114,6 +122,10 @@ def can_resume(path: Path, csv: Path, signature: str, *, require_resumable: bool
             return False
         if require_resumable and payload.get("resume_allowed", True) is not True:
             return False
+        if verify_configuration:
+            configuration = payload.get("configuration")
+            if not isinstance(configuration, dict) or hash_configuration(configuration) != signature:
+                return False
         hashes = payload.get("artifacts_sha256")
         if not isinstance(hashes, dict) or not hashes:
             return False

@@ -9,6 +9,8 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import os
+import re
 import shlex
 import time
 import traceback
@@ -22,7 +24,10 @@ from .classifier import classify_outcomes
 from .metrics import SCORED_STATUSES, summarize
 from .mutators import CATALOG, Operator
 from .parser import find_test_module_dirs
-from .provenance import can_resume, configuration_inputs, configuration_signature, resume_context_is_known, write_manifest
+from .provenance import (
+    can_resume, configuration_inputs, configuration_signature, hash_configuration,
+    resume_context_is_known, write_manifest,
+)
 from .reporter import CSV_COLUMNS, _atomic_stream, read_csv, write_csv, write_summary
 from .runner import Runner, binary_version, check_pinned_version
 from .scope import command_options, selected_test_files
@@ -54,13 +59,14 @@ def _log_path(output_dir: Path, repo_name: str) -> Path:
     return output_dir / f"{repo_name}.log"
 
 
-def _fail(output_dir: Path, repo_name: str, reason: str) -> RepoResult:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        with _log_path(output_dir, repo_name).open("x") as stream:
-            stream.write(reason + "\n")
-    except FileExistsError:
-        pass  # Never overwrite evidence from a previous attempt.
+def _fail(output_dir: Path | None, repo_name: str, reason: str) -> RepoResult:
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with _log_path(output_dir, repo_name).open("x") as stream:
+                stream.write(reason + "\n")
+        except FileExistsError:
+            pass  # Never overwrite evidence from a previous attempt.
     log.warning("repo %s FAILED: %s", repo_name, reason)
     return RepoResult(repo_name, "failed", reason=reason)
 
@@ -81,6 +87,8 @@ def run_repo(
     output_csv: Path | None = None,
     progress: Callable[[dict], None] | None = None,
     bounded_discovery: bool = False,
+    published_csv: Path | None = None,
+    local_gateway_sha256: str | None = None,
 ) -> RepoResult:
     """Run one repo (or subtree), isolating failures without discarding any work.
 
@@ -94,6 +102,11 @@ def run_repo(
     Each module completion reports ``module_sample`` as [elapsed seconds, scored
     mutants] when all selected rows scored and there were no other records, or null.
     ``bounded_discovery`` requires ``max_mutants`` and omits unselected mutant rows.
+
+    Local CLI staging requires both opt-ins and an explicit ``output_csv`` in a
+    private directory, with the same basename as ``published_csv``. The Gateway
+    SHA-256 binds reusable results to that build. Completed results return staged
+    paths; a verified skip returns published paths. This function never promotes.
     """
     repo_path, output_dir = Path(repo_path).resolve(), Path(output_dir)
     repo_name = repo_path.name
@@ -101,8 +114,23 @@ def run_repo(
     manifest_path = csv_path.with_suffix(".manifest.json")
     summary_path = csv_path.with_suffix(".summary.json")
     raw_dir = csv_path.with_suffix(".raw")
+    published_path = Path(published_csv) if published_csv is not None else csv_path
+    published_manifest_path = published_path.with_suffix(".manifest.json")
+    published_summary_path = published_path.with_suffix(".summary.json")
+    published_raw_dir = published_path.with_suffix(".raw")
+    published_artifacts = (published_path, published_manifest_path, published_summary_path, published_raw_dir)
+    local_cli = published_csv is not None or local_gateway_sha256 is not None
+    failure_dir = None if local_cli else output_dir
     started = time.perf_counter()
     try:
+        if local_cli:
+            if output_csv is None or published_csv is None or local_gateway_sha256 is None:
+                raise ValueError("local CLI staging requires output_csv, published_csv and local_gateway_sha256")
+            if not re.fullmatch(r"[0-9a-f]{64}", local_gateway_sha256):
+                raise ValueError("local CLI staging requires a lowercase SHA-256 Gateway digest")
+            if csv_path.name != published_path.name or csv_path.parent.resolve() == published_path.parent.resolve():
+                raise ValueError("local CLI staging requires the same CSV basename in a separate directory")
+            failure_dir = csv_path.parent
         repo_root = state.repo_root_of(repo_path).resolve()
         state.require_clean(repo_root)
         revision = state._git(repo_root, "rev-parse", "HEAD")
@@ -117,7 +145,9 @@ def run_repo(
             raise ValueError("max-mutants must be positive")
         if bounded_discovery and max_mutants is None:
             raise ValueError("bounded discovery requires max-mutants")
-        if csv_path.exists() and not manifest_path.is_file():
+        if local_cli and any(path.is_symlink() for path in published_artifacts):
+            raise RuntimeError("existing artifacts must not be symlinks; use a new output path")
+        if published_path.exists() and not published_manifest_path.is_file():
             raise RuntimeError("existing CSV lacks a completion manifest; use a new output path")
         tokens = shlex.split(test_cmd)
         if not tokens:
@@ -141,21 +171,29 @@ def run_repo(
         if bounded_discovery:
             runner_opt_ins["bounded_discovery"] = True
             options["bounded_discovery"] = True  # Bounded and legacy artifacts are not interchangeable.
-        signature = configuration_signature(repo_root, options)
+        if local_cli:
+            options["local_graftcode"] = {
+                "protocol": "oasis-cli-graftcode-v1", "gateway_sha256": local_gateway_sha256,
+            }
         configuration = configuration_inputs(repo_root, options)
+        signature = hash_configuration(configuration)
         initial_context_known = resume_context_is_known(repo_root)
-        if any(path.exists() for path in (csv_path, manifest_path, summary_path, raw_dir)):
-            if engine_version is not None and can_resume(manifest_path, csv_path, signature):
+        if any(path.exists() for path in published_artifacts):
+            if engine_version is not None and can_resume(
+                published_manifest_path, published_path, signature, verify_configuration=local_cli,
+            ):
                 if not resume_context_is_known(repo_root):
                     raise RuntimeError("external variable/workspace inputs prevent safe resume; use a new output path")
-                previous = read_csv(csv_path)
+                previous = read_csv(published_path)
                 if any(row.get("test_status") == "baseline_fail" for row in previous):
                     raise RuntimeError("baseline-failure results are not automatically reusable; use a new output path")
                 summary = summarize(previous)
                 return RepoResult(repo_name, "skipped", summary["generated_mutants"],
-                                  "verified completed manifest and CSV checksum", str(csv_path),
-                                  str(manifest_path), str(summary_path))
+                                  "verified completed manifest and CSV checksum", str(published_path),
+                                  str(published_manifest_path), str(published_summary_path))
             raise RuntimeError("existing artifacts do not match a completed manifest/configuration/checksum; use a new output path")
+        if local_cli and any(p.exists() or p.is_symlink() for p in (csv_path, manifest_path, summary_path, raw_dir)):
+            raise RuntimeError("existing staging artifacts; use a fresh staging directory")
         if progress is not None:
             progress({"phase": "discovering", "modules_total": None, "modules_completed": 0,
                       "total": None, "completed": 0})
@@ -190,17 +228,30 @@ def run_repo(
                             budget_seconds=remaining_budget, max_mutants=remaining_mutants,
                             log_dir=module_logs, **runner_opt_ins)
             module_started = time.perf_counter()
-            evidence: dict[str, object] = {"module_dir": str(md.relative_to(repo_root)), "log_dir": str(module_logs.resolve())}
+            published_logs = (published_raw_dir / module_logs.name).resolve()
+            # Only render references at their public location; hash and write the actual staged files.
+            staged_prefix = f"{module_logs.resolve()}{os.sep}" if local_cli else ""
+            published_prefix = f"{published_logs}{os.sep}"
+            evidence: dict[str, object] = {"module_dir": str(md.relative_to(repo_root)), "log_dir": str(published_logs)}
             try:
                 outcomes = runner.run_module()
                 if progress is None:
                     classify_outcomes(outcomes, [p.read_text() for p in selected_test_files(md, test_cmd)])
+                if staged_prefix:
+                    for row in outcomes:
+                        row.log_paths = row.log_paths.replace(staged_prefix, published_prefix)
                 all_outcomes.extend(outcomes)
                 evidence["status"] = "completed"
             finally:
                 module_elapsed = time.perf_counter() - module_started
+                command_events = getattr(runner, "command_events", [])
+                if staged_prefix:
+                    command_events = [
+                        {**event, "log_path": event["log_path"].replace(staged_prefix, published_prefix, 1)}
+                        if event.get("log_path") else event for event in command_events
+                    ]
                 evidence.update(duration_seconds=module_elapsed,
-                                command_events=getattr(runner, "command_events", []),
+                                command_events=command_events,
                                 scope_warnings=getattr(runner, "scope_warnings", []),
                                 provider_versions=getattr(runner, "provider_versions", {}),
                                 provider_lock_sha256=getattr(runner, "provider_lock_sha256", ""))
@@ -226,11 +277,11 @@ def run_repo(
                         "resume_allowed": initial_context_known and resume_context_is_known(repo_root),
                         "artifact_paths": [summary_path, *(p for p in raw_dir.rglob("*") if p.is_file())],
                         "modules": modules, "duration_seconds": time.perf_counter() - started,
-                        "summary_path": str(summary_path.resolve())})
+                        "summary_path": str(published_summary_path.resolve())})
         return RepoResult(repo_name, "completed", report["overall"]["generated_mutants"],
                           csv_path=str(csv_path), manifest_path=str(manifest_path), summary_path=str(summary_path))
     except Exception as exc:  # noqa: BLE001 -- batch isolation, not automatic destructive recovery
-        return _fail(output_dir, repo_name,
+        return _fail(failure_dir, repo_name,
                      f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
 
 
