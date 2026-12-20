@@ -8,6 +8,8 @@
 
 Rather than relying on basic code coverage metrics, Oasis evaluates the **semantic quality** of your `terraform test` assertions. It injects small, logical faults ("mutants") into `.tf` resource configurations, runs your test suite against each mutant, and reports whether your assertions successfully detect (kill) the injected failure—producing a **mutation score** that quantifies how rigorous your IaC tests actually are.
 
+**[Graftcode setup guide](https://github.com/DegenerateUSER/Oasis/blob/main/Docs/GRAFTCODE.md)** — Configure Graftcode Gateway for local runs and hosted evaluations on the `main` branch.
+
 ---
 
 ##  Benchmarks — Tested on 23 Real-World Repositories
